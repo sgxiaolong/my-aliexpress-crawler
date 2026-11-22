@@ -1,14 +1,16 @@
 import { config } from "./src/config/index.js";
 import { createApp } from "./src/app.js";
-import { closePersistentBrowser, getPersistentBrowser } from "./utils/tabScraper.js";
+import { disconnectPersistentBrowser, getPersistentBrowser } from "./utils/tabScraper.js";
 
 const app = createApp();
 
-process.on("SIGINT", async () => {
-  console.log("\n接收到退出信号，正在安全关闭常驻 Chrome 实例...");
-  await closePersistentBrowser();
+const shutdown = async () => {
+  console.log("\n接收到退出信号，正在断开连接；采集 Chrome 和登录页面继续保留...");
+  await disconnectPersistentBrowser();
   process.exit(0);
-});
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 const server = app.listen(config.port, config.host, async () => {
   console.log("==========================================================");

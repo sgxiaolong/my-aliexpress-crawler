@@ -19,4 +19,4 @@ npm start
 
 `npm start` 与 `npm run serve` 均启动 HTTP 服务。历史独立采集脚本已退役，已有 Profile、Cookie 和采集数据保留。
 
-服务启动时使用系统 Chrome、独立 Profile `user_data_profile_puppeteer/` 和 CDP `9223`。浏览器最小化打开商品示例页与 CSP 示例页，便于人工登录或处理验证码，但不会抢占前台。详情见 [docs/系统架构.md](docs/系统架构.md) 和 [docs/接口参考.md](docs/接口参考.md)。
+服务启动时以普通进程启动系统 Chrome，再通过 CDP `9223` 连接；继续使用原独立 Profile `user_data_profile_puppeteer/`，不附加 Puppeteer 的禁用密码保存等自动化参数。新浏览器最小化打开商品示例页与 CSP 主页，便于人工登录或处理验证码。服务退出只断开连接，保留 Chrome 和页面，下次启动直接复用。详情见 [docs/系统架构.md](docs/系统架构.md) 和 [docs/接口参考.md](docs/接口参考.md)。

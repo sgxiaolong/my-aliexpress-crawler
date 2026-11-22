@@ -4,6 +4,8 @@ import * as cheerio from "cheerio";
 import fs from "fs";
 import path from "path";
 import { config } from "../src/config/index.js";
+import { ensureManagedChrome } from "./chromeRuntime.js";
+import { inspectVerification, publicPageUrl, waitForVerifiedData, VerificationPages } from "./sliderVerification.js";
 
 import { getReviews, parseJsonp, extractDataFromApiResponse, buildProductJson } from "aliexpress-product-scraper";
 import { normalizeCookies, ALIEXPRESS_DOMAIN, CSP_DOMAIN } from "./cookieUtils.js";
@@ -13,7 +15,8 @@ puppeteer.use(StealthPlugin());
 let persistentBrowser = null;
 let browserLaunchingPromise = null;
 let startupPages = { product: null, csp: null };
-// 延续既有的独立采集 Profile，切换到系统 Chrome 时无需重新登录。
+const verificationPages = new VerificationPages();
+// 始终保留既有独立 Profile 中的登录资料；站点仍可能要求重新验证。
 const USER_DATA_DIR = config.userDataDir;
 const CRAWLER_CDP_PORT = Number(process.env.CRAWLER_CDP_PORT || 9223);
 const SYSTEM_CHROME_EXECUTABLES = [
@@ -78,31 +81,6 @@ export const extractInstructionManual = (source) => {
 };
 
 /**
- * 尝试通过 DevToolsActivePort 连接本地已经挂载该 userDataDir 运行着的 Chrome 实例
- */
-const connectToExistingBrowser = async (userDataDir) => {
-  try {
-    const portFile = path.join(userDataDir, "DevToolsActivePort");
-    if (fs.existsSync(portFile)) {
-      const lines = fs.readFileSync(portFile, "utf-8").trim().split(/\r?\n/);
-      const port = lines[0]?.trim();
-      const wsPath = lines[1]?.trim();
-      if (port && wsPath && Number(port) === CRAWLER_CDP_PORT) {
-        const wsEndpoint = `ws://127.0.0.1:${port}${wsPath}`;
-        const browser = await puppeteer.connect({
-          browserWSEndpoint: wsEndpoint,
-          defaultViewport: null,
-        });
-        return browser;
-      }
-    }
-  } catch (err) {
-    // 连接现存实例失败
-  }
-  return null;
-};
-
-/**
  * 获取常驻浏览器单例实例（方案 A：单实例常驻 + 多标签页并发池 + 自动复用现存实例 + 并发防冲突）
  */
 export const getPersistentBrowser = async () => {
@@ -110,50 +88,27 @@ export const getPersistentBrowser = async () => {
     return persistentBrowser;
   }
 
-  // 防止高并发请求同时触发多次 puppeteer.launch
+  // 防止高并发请求同时启动或连接多个 Chrome。
   if (browserLaunchingPromise) {
     return await browserLaunchingPromise;
   }
 
   browserLaunchingPromise = (async () => {
     try {
-      // 1. 优先连接同一独立 Profile 的系统 Chrome（固定 CDP 9223），若有则直接复用。
-      console.log("🚀 [BrowserPool] 正在初始化常驻 Puppeteer 浏览器实例...");
-      persistentBrowser = await connectToExistingBrowser(USER_DATA_DIR);
-      const reusedBrowser = Boolean(persistentBrowser);
-      if (persistentBrowser) {
-        console.log("✅ [BrowserPool] 已复用原有 Chrome Profile，会话与已打开页面保持不变。");
-      } else {
-        const executablePath = resolveSystemChromeExecutable();
-        if (!executablePath) {
-          throw new Error("未找到系统 Chrome，请设置 CRAWLER_CHROME_EXECUTABLE 指向 chrome.exe");
-        }
-        persistentBrowser = await puppeteer.launch({
-          headless: false,
-          defaultViewport: null,
-          userDataDir: USER_DATA_DIR,
-          executablePath,
-          // Puppeteer 默认会随机占用调试端口；这里改为固定 9223，便于服务健康检查与人工排障。
-          ignoreDefaultArgs: ["--remote-debugging-port=0"],
-          args: [
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-blink-features=AutomationControlled",
-            "--remote-debugging-address=127.0.0.1",
-            `--remote-debugging-port=${CRAWLER_CDP_PORT}`,
-            // 保持浏览器在任务栏后台，避免服务启动时抢占当前桌面焦点。
-            "--start-minimized",
-            // 最小化窗口时仍保持采集页面的网络和定时器正常运行。
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-background-timer-throttling",
-          ],
-        });
-        console.log(`✅ [BrowserPool] 系统 Chrome 已以 CDP ${CRAWLER_CDP_PORT} 挂载独立 Profile 启动，多标签页并发池已就绪！`);
-      }
+      console.log("🚀 [BrowserPool] 正在连接独立的系统 Chrome...");
+      const { browserWSEndpoint, reused: reusedBrowser } = await ensureManagedChrome({
+        userDataDir: USER_DATA_DIR,
+        port: CRAWLER_CDP_PORT,
+        executablePath: resolveSystemChromeExecutable(),
+        startMinimized: String(process.env.CRAWLER_KEEP_WINDOW_MINIMIZED || "true").toLowerCase() !== "false",
+      });
+      persistentBrowser = await puppeteer.connect({ browserWSEndpoint, defaultViewport: null });
+      console.log(reusedBrowser
+        ? "✅ [BrowserPool] 已复用原有 Chrome Profile，会话与已打开页面保持不变。"
+        : `✅ [BrowserPool] 普通系统 Chrome 已以 CDP ${CRAWLER_CDP_PORT} 挂载原有 Profile 启动。`);
 
-      // 启动时同时读取两套 Cookie 文件注入浏览器
-      const cookieLoadTasks = [
+      // 仅新启动 Chrome 时加载可选旧 Cookie 文件；重连不覆盖浏览器中的最新登录态。
+      const cookieLoadTasks = reusedBrowser ? [] : [
         { file: COOKIE_FILE, label: "速卖通主站", domain: ALIEXPRESS_DOMAIN },
         { file: CSP_COOKIE_FILE, label: "CSP 卖家中心", domain: CSP_DOMAIN },
       ];
@@ -170,10 +125,25 @@ export const getPersistentBrowser = async () => {
       }
 
       // Reconnecting must never navigate or close pages opened by the user.
-      const existingPages = reusedBrowser ? await persistentBrowser.pages() : [];
+      const existingPages = await persistentBrowser.pages();
       const openedStartupPages = await Promise.all(
         STARTUP_URLS.map(async (url) => {
-          const existing = existingPages.find(page => page.url().startsWith(new URL(url).origin + '/'));
+          const origin = new URL(url).origin;
+          const existing = existingPages.find((page) => {
+            const current = URL.parse(page.url());
+            if (!current) return false;
+            // AliExpress redirects www product pages to regional hosts such as es.
+            // They still use the same Profile; reconnecting must not open another copy.
+            if (origin === "https://www.aliexpress.com" &&
+                /(^|\.)aliexpress\.com$/.test(current.hostname) &&
+                /^\/item\/\d+\.html\/?$/.test(current.pathname)) return true;
+            if (current.origin === origin) return true;
+            // CSP 未登录时会跳转统一登录域名；重启服务也应复用该页，保留输入内容。
+            return origin === "https://csp.aliexpress.com" &&
+              ["login.aliexpress.com", "passport.aliexpress.com"].includes(current.hostname) &&
+              (current.searchParams.get("bizSegment") === "CSP" ||
+                URL.parse(current.searchParams.get("return_url"))?.hostname === "csp.aliexpress.com");
+          });
           if (existing) return existing;
           const page = await persistentBrowser.newPage();
           try {
@@ -210,17 +180,13 @@ const inspectSessionPage = async (page, kind) => {
     return { status: "unknown", message: "浏览器页面尚未就绪" };
   }
 
-  const snapshot = await page.evaluate(() => ({
-    url: location.href,
-    title: document.title || "",
-    text: (document.body?.innerText || "").slice(0, 1200),
-  })).catch(() => ({ url: page.url(), title: "", text: "" }));
-  const evidence = `${snapshot.url}\n${snapshot.title}\n${snapshot.text}`.toLowerCase();
-  const isLogin = /login\.aliexpress\.com|passport\.aliexpress\.com|\b(sign in|login)\b|登录|登陆/.test(evidence);
-  const isCaptcha = /sec\.aliexpress\.com|slider|验证码|captcha|security check|punish|validate/.test(evidence);
+  const snapshot = { url: publicPageUrl(page.url()) };
+  const { required: isCaptcha, login: isLogin, observed } = await inspectVerification(page);
+  if (!observed) return { status: "unknown", message: "页面正在跳转，等待会话状态确认", url: snapshot.url };
 
   if (isCaptcha) {
-    return { status: "captcha_required", message: "页面需要完成验证码或安全验证", url: snapshot.url };
+    const blocked = verificationPages.entries.get(page)?.error;
+    return { status: "captcha_required", message: blocked?.message || "检测到安全验证，采集时将自动尝试拖动滑块", url: snapshot.url };
   }
   if (isLogin) {
     return { status: "login_required", message: "页面已跳转登录，请在已打开窗口登录", url: snapshot.url };
@@ -239,16 +205,20 @@ const inspectSessionPage = async (page, kind) => {
 };
 
 /**
- * 只读取服务启动时已打开的两个页面，不重新导航、不注入 Cookie。
+ * 优先读取当前采集/保留的验证页，再读取启动页面；不导航、不注入 Cookie。
  * 控制台据此展示主站验证码状态与 CSP 登录状态。
  */
 export const getAliExpressSessionStatus = async () => {
   try {
     await getPersistentBrowser();
-    const [product, csp] = await Promise.all([
-      inspectSessionPage(startupPages.product, "product"),
-      inspectSessionPage(startupPages.csp, "csp"),
-    ]);
+    const statusFor = async (kind) => {
+      for (const page of verificationPages.pages(kind)) {
+        const status = await inspectSessionPage(page, kind);
+        if (["captcha_required", "login_required"].includes(status.status)) return status;
+      }
+      return inspectSessionPage(startupPages[kind], kind);
+    };
+    const [product, csp] = await Promise.all([statusFor("product"), statusFor("csp")]);
     return { product, csp };
   } catch (error) {
     const message = error?.message || String(error);
@@ -294,28 +264,32 @@ export const scrapeWithTab = async (
 
   const browser = await getPersistentBrowser();
   // 核心：在常驻浏览器中打开一个新的并发标签页 (Tab)
-  const page = await browser.newPage();
+  const page = await verificationPages.acquire(browser, "product");
   // 浏览器在启动阶段已最小化。这里不能再次切换窗口状态：newPage 会短暂
   // 激活 Chrome，而紧随其后的最小化会造成“前台闪一下再收起”的循环。
   // 新标签继承已最小化的窗口状态，采集过程无需再碰窗口。
 
+  let failure = null;
+  let onRequest;
+  let onResponse;
   try {
     let apiData = null;
 
     // 监听发送出去的请求
-    page.on("request", (req) => {
+    onRequest = (req) => {
       const url = req.url();
       if (url.includes("mtop.aliexpress") || url.includes("aliexpress.com/item/")) {
-        console.log(`🌐 [HTTP请求] ${req.method()} -> ${url}`);
+        console.log(`🌐 [HTTP请求] ${req.method()} -> ${publicPageUrl(url)}`);
       }
-    });
+    };
+    page.on("request", onRequest);
 
     // 监听接收到的 HTTP 响应流
-    page.on("response", async (response) => {
+    onResponse = async (response) => {
       const url = response.url();
       const status = response.status();
       if (url.includes("mtop.aliexpress") || url.includes("aliexpress.com/item/")) {
-        console.log(`📥 [HTTP响应] 状态码: ${status} | URL: ${url.slice(0, 100)}...`);
+        console.log(`📥 [HTTP响应] 状态码: ${status} | URL: ${publicPageUrl(url)}`);
       }
       if (url.includes("mtop.aliexpress") && url.includes("pdp")) {
         try {
@@ -332,7 +306,8 @@ export const scrapeWithTab = async (
           console.warn(`⚠️ [API截获] 读取详情报文异常:`, err.message);
         }
       }
-    });
+    };
+    page.on("response", onResponse);
 
     // 访问商品详情页面
     const targetUrl = `https://www.aliexpress.com/item/${id}.html`;
@@ -340,24 +315,24 @@ export const scrapeWithTab = async (
     await page.goto(targetUrl, {
       waitUntil: "domcontentloaded",
       timeout: timeout,
+    }).catch(async (error) => {
+      const state = await inspectVerification(page);
+      if (!state.required && !state.login) throw error;
     });
 
     const currentUrl = page.url();
     const pageTitle = await page.title();
-    console.log(`📄 [当前页面] 标题: "${pageTitle}" | 最终有效地址: ${currentUrl}`);
+    console.log(`📄 [当前页面] 标题: "${pageTitle}" | 最终有效地址: ${publicPageUrl(currentUrl)}`);
 
     let data = null;
     let instructionManual = null;
-    const maxWaitTime = 15000;
-    const startTime = Date.now();
-
-    while (!data && Date.now() - startTime < maxWaitTime) {
+    data = await waitForVerifiedData(page, async () => {
       if (apiData) {
-        data = extractDataFromApiResponse(apiData);
-        if (data) {
+        const extracted = extractDataFromApiResponse(apiData);
+        if (extracted) {
           instructionManual = extractInstructionManual(apiData);
-          console.log(`🎉 [数据提取] 从拦截 API 成功提取商品核心数据！商品标题: ${data.subject || data.title}`);
-          break;
+          console.log(`🎉 [数据提取] 从拦截 API 成功提取商品核心数据！商品标题: ${extracted.subject || extracted.title}`);
+          return extracted;
         }
       }
 
@@ -367,24 +342,19 @@ export const scrapeWithTab = async (
         } catch {
           return null;
         }
-      });
+      }).catch(() => null);
 
       if (runParamsData && Object.keys(runParamsData).length > 0) {
-        data = runParamsData;
         instructionManual = extractInstructionManual(runParamsData);
         console.log(`🎉 [数据提取] 从 window.runParams 成功提取商品核心数据！`);
-        break;
+        return runParamsData;
       }
-
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
+      return null;
+    }, { verificationOptions: { onAttempt: (attempt) => console.log(`[验证] 商品 ${id} 自动拖动滑块，第 ${attempt}/2 次`) } });
 
     if (!data) {
-      const htmlSnippet = await page.content();
-      console.error(`❌ [拉取失败诊断] 当前网页标题: "${pageTitle}" | URL: ${currentUrl}`);
-      console.error(`❌ [网页 HTML 片段前 300 字符]: ${htmlSnippet.slice(0, 300).replace(/\n/g, " ")}`);
       throw new Error(
-        `拉取商品 ${id} 失败：页面标题[${pageTitle}] 会话可能已过期转跳登录或遭遇人机滑块拦截 (Timeout/Login Required)`
+        `SCRAPE_DATA_TIMEOUT: 商品 ${id} 页面未在等待时限内返回有效详情数据`
       );
     }
 
@@ -430,11 +400,13 @@ export const scrapeWithTab = async (
     }
 
     return productResult;
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    // 无论是成功还是失败，抓完立刻关闭当前标签页释放内存，绝不影响主浏览器其它标签页
-    if (page && !page.isClosed()) {
-      await page.close();
-    }
+    if (onRequest) page.off("request", onRequest);
+    if (onResponse) page.off("response", onResponse);
+    await verificationPages.release(page, failure);
   }
 };
 
@@ -450,11 +422,13 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
   if (!cspUrl) throw new Error("请提供有效的 CSP 竞价报名页面 URL");
 
   const browser = await getPersistentBrowser();
-  const page = await browser.newPage();
+  const page = await verificationPages.acquire(browser, "csp");
   // 同上：仅在浏览器启动时最小化一次，避免 CSP 采集新标签反复抢焦点。
 
+  let failure = null;
+  let onResponse;
   try {
-    console.log(`🏪 [CSP抓取] 正在打开竞价页: ${cspUrl}`);
+    console.log(`🏪 [CSP抓取] 正在打开竞价页: ${publicPageUrl(cspUrl)}`);
 
     /** 存放从网络拦截到的原始 keyAttributes 数组 */
     let capturedKeyAttributes = null;
@@ -464,7 +438,7 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
     let capturedCategoryChain = "";
 
     // 拦截来自 seller-acs.aliexpress.com 的竞价任务查询接口响应
-    page.on("response", async (response) => {
+    onResponse = async (response) => {
       const url = response.url();
       // 精准匹配 bidding.task.query 接口（即截图中的 Request URL）
       if (
@@ -538,30 +512,22 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
           console.warn(`⚠️ [CSP-API] 解析响应 JSON 失败:`, err.message);
         }
       }
-    });
+    };
+    page.on("response", onResponse);
 
-    await page.goto(cspUrl, { waitUntil: "domcontentloaded", timeout });
+    await page.goto(cspUrl, { waitUntil: "domcontentloaded", timeout }).catch(async (error) => {
+      const state = await inspectVerification(page);
+      if (!state.required && !state.login) throw error;
+    });
 
     const currentUrl = page.url();
     const pageTitle = await page.title();
-    console.log(`📄 [CSP页面] 标题: "${pageTitle}" | URL: ${currentUrl}`);
+    console.log(`📄 [CSP页面] 标题: "${pageTitle}" | URL: ${publicPageUrl(currentUrl)}`);
 
-    // 精准鉴别 1：如果转跳到登录页、通行证或安全风控页，必定为 CSP Cookie 缺失或失效！
-    if (
-      currentUrl.includes("login.aliexpress.com") ||
-      currentUrl.includes("passport.aliexpress.com") ||
-      currentUrl.includes("punish") ||
-      pageTitle.includes("登录") ||
-      pageTitle.includes("Login")
-    ) {
-      throw new Error("CSP_COOKIE_EXPIRED: 当前 CSP 卖家中心已转跳至登录/拦截页面，Cookie 未设置或已失效");
-    }
-
-    // 等待 API 响应被截获（最多等 25 秒）
-    const waitStart = Date.now();
-    while (capturedKeyAttributes === null && Date.now() - waitStart < 25000) {
-      await new Promise((r) => setTimeout(r, 500));
-    }
+    await waitForVerifiedData(page, async () => capturedKeyAttributes, {
+      timeoutMs: 25000,
+      verificationOptions: { onAttempt: (attempt) => console.log(`[验证] CSP 自动拖动滑块，第 ${attempt}/2 次`) },
+    });
 
     if (capturedKeyAttributes === null) {
       // 截图备查
@@ -597,17 +563,22 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
       categoryId: capturedCategoryId,
       categoryChain: capturedCategoryChain,
     };
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    if (page && !page.isClosed()) await page.close();
+    if (onResponse) page.off("response", onResponse);
+    await verificationPages.release(page, failure);
   }
 };
 
 /**
- * 进程关闭时安全销毁常驻浏览器
+ * 进程退出只断开 CDP，保留独立 Chrome、登录态与人工操作页面。
  */
-export const closePersistentBrowser = async () => {
+export const disconnectPersistentBrowser = async () => {
   if (persistentBrowser) {
-    await persistentBrowser.close();
+    await persistentBrowser.disconnect();
     persistentBrowser = null;
+    startupPages = { product: null, csp: null };
   }
 };

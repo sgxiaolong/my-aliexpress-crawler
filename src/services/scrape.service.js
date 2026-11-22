@@ -20,6 +20,24 @@ const isCookieExpiredOrBlockedError = (err) => {
   );
 };
 
+const mapVerificationFailure = (error, kind = "product") => {
+  if (error?.code === "CAPTCHA_REQUIRED") {
+    return new HttpError(409, "CAPTCHA_REQUIRED", error.message, {
+      action_required: "COMPLETE_VERIFICATION",
+      retryable: false,
+      verification_attempts: error.attempts,
+      verification_reason: error.reason,
+      page_kind: kind,
+    });
+  }
+  if (error?.code === "LOGIN_REQUIRED") {
+    return new HttpError(401, kind === "csp" ? "CSP_COOKIE_EXPIRED" : "COOKIE_EXPIRED_OR_BLOCKED", error.message, {
+      action_required: kind === "csp" ? "RELOGIN_CSP" : "RELOGIN",
+    });
+  }
+  return null;
+};
+
 const mapCspFailureToHttpError = (productId, failReason) => {
   if (
     failReason.includes("CSP_COOKIE_EXPIRED") ||
@@ -119,7 +137,7 @@ export async function scrapeProduct(productId, options = {}) {
             categoryChain: categoryChain || "",
           };
       } catch (error) {
-        throw mapCspFailureToHttpError(id, error?.message || "CSP 页面未能抓取属性");
+        throw mapVerificationFailure(error, "csp") || mapCspFailureToHttpError(id, error?.message || "CSP 页面未能抓取属性");
       }
     }
 
@@ -152,6 +170,11 @@ export async function scrapeProduct(productId, options = {}) {
     return productData;
   } catch (err) {
     if (err instanceof HttpError) throw err;
+    const verificationError = mapVerificationFailure(err);
+    if (verificationError) throw verificationError;
+    if (err.message?.startsWith("SCRAPE_DATA_TIMEOUT:")) {
+      throw new HttpError(504, "SCRAPE_DATA_TIMEOUT", err.message);
+    }
     if (isCookieExpiredOrBlockedError(err)) {
       throw new HttpError(
         401,
@@ -208,6 +231,8 @@ export async function scrapeCspAttrs({ productId, cspUrl }) {
       raw_key_attributes: raw,
     };
   } catch (error) {
+    const verificationError = mapVerificationFailure(error, "csp");
+    if (verificationError) throw verificationError;
     throw new HttpError(500, "CSP_SCRAPE_FAILED", error.message, {
       productId: productId || null,
       cspUrl: resolvedCspUrl,

@@ -87,15 +87,3 @@ export const normalizeCookies = (inputCookies, domain = ALIEXPRESS_DOMAIN) => {
 
   return [];
 };
-
-/**
- * 将规范化的 Cookie 对象数组转回 HTTP Header Cookie 字符串
- * @param {Array<object>} cookiesArray
- * @returns {string}
- */
-export const formatCookieHeader = (cookiesArray) => {
-  if (!Array.isArray(cookiesArray) || cookiesArray.length === 0) {
-    return "";
-  }
-  return cookiesArray.map((c) => `${c.name}=${c.value}`).join("; ");
-};

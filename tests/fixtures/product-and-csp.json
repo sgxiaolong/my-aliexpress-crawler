@@ -1,0 +1,57 @@
+{
+  "product": {
+    "data": {
+      "result": {
+        "GLOBAL_DATA": {
+          "globalData": {
+            "productId": 90001,
+            "categoryId": 120,
+            "subject": "Sample storage box",
+            "storeName": "Example shop",
+            "currencyCode": "USD"
+          }
+        },
+        "PRODUCT_TITLE": { "text": "Sample storage box" },
+        "QUANTITY_PC": { "totalAvailableInventory": 8 },
+        "HEADER_IMAGE_PC": {
+          "imagePathList": ["https://images.example.invalid/sample-box.jpg"]
+        },
+        "PRODUCT_PROP_PC": {
+          "showedProps": [
+            { "attrName": "Material", "attrValue": "Plastic" },
+            { "attrName": "Shape", "attrValue": "Square" },
+            { "attrName": "Drawer count", "attrValue": 0 }
+          ]
+        }
+      }
+    }
+  },
+  "csp": {
+    "conflict": {
+      "data": { "data": { "biddingTaskInfo": {
+        "categoryIdList": [300, 301],
+        "supperLinkItemCategory": "Home > Storage",
+        "keyAttributes": [
+          { "key": "material", "name": "Material", "valueList": [{ "value": "Steel" }] },
+          { "key": "finish", "name": "Finish", "valueList": [{ "value": "Matte" }] }
+        ]
+      } } }
+    },
+    "missingCategory": {
+      "data": { "data": { "biddingTaskInfo": {
+        "keyAttributes": [{ "name": "Finish", "valueList": [{ "value": "Gloss" }] }]
+      } } }
+    },
+    "renamedFields": {
+      "data": { "payload": { "task": {
+        "categoryIdList": [" 400 ", 401, ""],
+        "supperLinkItemCategory": "Home > Containers",
+        "itemAttributes": [
+          { "label": "Shape", "value": "Round" },
+          { "key": "depth", "value": 0 },
+          { "value": "unnamed entry" }
+        ]
+      } } }
+    }
+  }
+}

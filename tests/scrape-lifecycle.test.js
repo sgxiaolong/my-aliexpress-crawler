@@ -111,6 +111,21 @@ test('one slot owns one page and main-site failure never starts orphan CSP work'
   assert.equal(released, 2);
 });
 
+test('existing product attribute mappings take precedence over raw specs before applying CSP', async () => {
+  const context = vm.createContext({
+    ...tabPool, HttpError, console: { log() {} },
+    scrapeWithTab: async () => ({
+      title: 'Sample', specs: [{ name: 'Material', value: 'Plastic' }, { name: 'Size', value: 'Small' }],
+      attributes: { Material: 'Wood', Colour: 'Green' },
+    }),
+    fetchCspUrlByProductId: async () => ({ cspUrl: 'fixture' }),
+    scrapeCspProductAttrs: async () => ({ attrs: { Colour: 'Blue' }, raw: [] }),
+  });
+  vm.runInContext(source, context);
+  const product = await context.scrapeProduct('1');
+  assert.deepEqual({ ...product.attributes }, { Size: 'Small', Material: 'Wood', Colour: 'Blue' });
+});
+
 test('product and standalone CSP requests share slots and a failed page releases the next request', async t => {
   const previousLimit = config.maxConcurrentTabs;
   config.maxConcurrentTabs = 1;

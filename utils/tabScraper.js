@@ -539,15 +539,16 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
 
     // 将 keyAttributes 数组转换为简洁键值对格式
     // 原始结构: [{ key, name, valueList: [{ value, valueId }] }]
-    /** @type {Record<string, string>} */
-    const productAttrs = {};
+    /** @type {[string, string][]} */
+    const entries = [];
     for (const attr of capturedKeyAttributes) {
-      const attrName = attr.name || attr.label || String(attr.key);
-      const attrValue = attr.valueList?.[0]?.value ?? attr.value ?? "";
-      if (attrName && attrValue) {
-        productAttrs[attrName] = String(attrValue);
+      const attrName = attr?.name || attr?.label || attr?.key;
+      const attrValue = attr?.valueList?.[0]?.value ?? attr?.value;
+      if (attrName != null && attrName !== "" && attrValue != null && attrValue !== "") {
+        entries.push([String(attrName), String(attrValue)]);
       }
     }
+    const productAttrs = Object.fromEntries(entries);
 
     console.log(
       `🎉 [CSP抓取] 商品属性提取完成，共 ${Object.keys(productAttrs).length} 个:`,

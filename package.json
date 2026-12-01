@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "serve": "node server.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --experimental-test-module-mocks --test tests/*.test.js"
   },
   "dependencies": {
     "aliexpress-product-scraper": "file:./libs/aliexpress-product-scraper",

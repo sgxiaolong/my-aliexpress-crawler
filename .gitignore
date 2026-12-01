@@ -5,4 +5,5 @@ user_data_profile_puppeteer/
 !package.json
 !/package-lock.json
 !/contracts/openapi.json
+!/tests/fixtures/product-and-csp.json
 cookie.txt

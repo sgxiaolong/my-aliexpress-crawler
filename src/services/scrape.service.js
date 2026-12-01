@@ -156,7 +156,17 @@ export async function scrapeProduct(productId, options = {}) {
       productData.sourceCategoryId = resolvedCategory.sourceCategoryId;
       productData.cspInfo = cspData;
       productData.cspProductAttrs = cspData.productAttrs;
+      // 共享采集库把主站属性保存在原始 specs 数组。
+      const specAttributes = Object.create(null);
+      for (const spec of Array.isArray(productData.specs) ? productData.specs : []) {
+        const name = spec?.attrName ?? spec?.name;
+        const value = spec?.attrValue ?? spec?.value;
+        if (typeof name === "string" && name && value != null && value !== "") {
+          specAttributes[name] = value;
+        }
+      }
       productData.attributes = {
+        ...specAttributes,
         ...(productData.attributes || {}),
         ...cspData.productAttrs,
       };

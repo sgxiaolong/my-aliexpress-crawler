@@ -1,27 +1,36 @@
 import { scrapeCspAttrs, scrapeProduct } from "../services/scrape.service.js";
 import { sendError } from "../utils/httpError.js";
 
-export const scrapeProductController = async (req, res) => {
+async function sendScrapeResponse(res, run) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  res.once("close", cancel);
   try {
+    if (res.destroyed) return;
+    const payload = await run(controller.signal);
+    if (!controller.signal.aborted) return res.status(200).json(payload);
+  } catch (error) {
+    if (!controller.signal.aborted) return sendError(res, error);
+  } finally {
+    res.off("close", cancel);
+  }
+}
+
+export const scrapeProductController = (req, res) =>
+  sendScrapeResponse(res, async (signal) => {
     const id = req.query.id || req.body?.id || req.body?.productId;
     const includeCsp = req.query.includeCsp !== "false" && req.body?.includeCsp !== false;
-    const data = await scrapeProduct(id, { includeCsp });
-    return res.status(200).json({
+    const data = await scrapeProduct(id, { includeCsp, signal });
+    return {
       success: true,
       mode: "Browser-Tab-Pool (Plan A)",
       timestamp: new Date().toISOString(),
       data,
-    });
-  } catch (error) {
-    return sendError(res, error);
-  }
-};
+    };
+  });
 
-export const scrapeCspAttrsController = async (req, res) => {
-  try {
-    const result = await scrapeCspAttrs(req.body || {});
-    return res.status(200).json({ success: true, ...result });
-  } catch (error) {
-    return sendError(res, error);
-  }
-};
+export const scrapeCspAttrsController = (req, res) =>
+  sendScrapeResponse(res, async (signal) => {
+    const result = await scrapeCspAttrs(req.body || {}, signal);
+    return { success: true, ...result };
+  });

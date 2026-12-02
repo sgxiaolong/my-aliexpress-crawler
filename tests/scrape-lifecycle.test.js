@@ -160,6 +160,42 @@ test('product and standalone CSP requests share slots and a failed page releases
   assert.deepEqual(tabPool.getTabPoolStatus(), { activeTabs: 0, queuedTabs: 0, maxConcurrentTabs: 1 });
 });
 
+test('disconnected product and CSP requests leave the queue before the next page opens', async t => {
+  const previousLimit = config.maxConcurrentTabs;
+  config.maxConcurrentTabs = 1;
+  t.after(() => { config.maxConcurrentTabs = previousLimit; });
+  const visits = [];
+  const context = vm.createContext({
+    ...tabPool, HttpError, AbortController, console: { log() {} },
+    scrapeWithTab: async id => { visits.push(id); return { title: 'fixture' }; },
+    scrapeCspProductAttrs: () => assert.fail('disconnected CSP request started'),
+    sendError: () => assert.fail('wrote a response after disconnect'),
+  });
+  const controllers = (await fs.readFile(new URL('../src/controllers/scrape.controller.js', import.meta.url), 'utf8'))
+    .replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
+  vm.runInContext(source + '\n' + controllers, context);
+  const productResponse = new EventEmitter();
+  const cspResponse = new EventEmitter();
+  await tabPool.acquireTabSlot();
+  try {
+    const product = vm.runInContext('scrapeProductController', context)({ query: { id: 'gone' } }, productResponse);
+    const csp = vm.runInContext('scrapeCspAttrsController', context)({ body: { cspUrl: 'unused' } }, cspResponse);
+    assert.equal(tabPool.getTabPoolStatus().queuedTabs, 2);
+    productResponse.emit('close');
+    cspResponse.emit('close');
+    await Promise.all([product, csp]);
+    assert.equal(tabPool.getTabPoolStatus().queuedTabs, 0);
+    assert.equal(tabPool.getTabPoolStatus().activeTabs, 1);
+    assert.equal(productResponse.listenerCount('close'), 0);
+    assert.equal(cspResponse.listenerCount('close'), 0);
+  } finally {
+    tabPool.releaseTabSlot();
+  }
+  await context.scrapeProduct('next', { includeCsp: false });
+  assert.deepEqual(visits, ['next']);
+  assert.equal(tabPool.getTabPoolStatus().activeTabs, 0);
+});
+
 for (const [productUrl, cspUrl] of [
   ['https://www.aliexpress.com/item/123.html', 'https://csp.aliexpress.com/user-page'],
   ['https://www.aliexpress.com/item/123.html', 'https://login.aliexpress.com/user/seller/login?bizSegment=CSP&return_url=https%3A%2F%2Fcsp.aliexpress.com%2F'],

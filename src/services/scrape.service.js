@@ -109,7 +109,7 @@ export async function scrapeProduct(productId, options = {}) {
     );
   }
 
-  await acquireTabSlot();
+  await acquireTabSlot(options.signal);
 
   try {
     console.log(`[Scrape] Start product ${id} (includeCsp=${includeCsp})`);
@@ -199,7 +199,7 @@ export async function scrapeProduct(productId, options = {}) {
   }
 }
 
-export async function scrapeCspAttrs({ productId, cspUrl }) {
+export async function scrapeCspAttrs({ productId, cspUrl }, signal) {
   if (!productId && !cspUrl) {
     throw new HttpError(
       400,
@@ -229,7 +229,7 @@ export async function scrapeCspAttrs({ productId, cspUrl }) {
     }
   }
 
-  await acquireTabSlot();
+  await acquireTabSlot(signal);
   try {
     const { attrs, raw } = await scrapeCspProductAttrs(resolvedCspUrl);
     return {

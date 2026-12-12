@@ -5,7 +5,7 @@ import fs from "fs";
 import path from "path";
 import { config } from "../src/config/index.js";
 import { ensureManagedChrome } from "./chromeRuntime.js";
-import { inspectVerification, publicPageUrl, waitForVerifiedData, VerificationPages } from "./sliderVerification.js";
+import { inspectVerification, publicPageUrl, waitForVerifiedData, VerificationPages, VerificationRequiredError } from "./sliderVerification.js";
 
 import { getReviews, parseJsonp, extractDataFromApiResponse, buildProductJson } from "aliexpress-product-scraper";
 import { normalizeCookies, ALIEXPRESS_DOMAIN, CSP_DOMAIN } from "./cookieUtils.js";
@@ -418,7 +418,7 @@ export const scrapeWithTab = async (
  * @param {number} timeout - 超时毫秒数，默认 60000
  * @returns {Promise<{ attrs: Record<string, string>, raw: Array }>}
  */
-export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
+export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000, { imageOnly = false, requiredSkusOnly = false } = {}) => {
   if (!cspUrl) throw new Error("请提供有效的 CSP 竞价报名页面 URL");
 
   const browser = await getPersistentBrowser();
@@ -432,6 +432,8 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
 
     /** 存放从网络拦截到的原始 keyAttributes 数组 */
     let capturedKeyAttributes = null;
+    let mainImage = null;
+    let referenceSkus = null;
     /** CSP 竞价接口给出的完整类目链及其末级类目 */
     let capturedCategoryIdList = [];
     let capturedCategoryId = "";
@@ -439,11 +441,10 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
 
     // 拦截来自 seller-acs.aliexpress.com 的竞价任务查询接口响应
     onResponse = async (response) => {
-      const url = response.url();
-      // 精准匹配 bidding.task.query 接口（即截图中的 Request URL）
+      const url = URL.parse(response.url());
       if (
-        url.includes("seller-acs.aliexpress.com") &&
-        url.includes("mtop.ae.price.super.link.bidding.task.query")
+        url?.origin === "https://seller-acs.aliexpress.com" &&
+        url.pathname.includes("mtop.ae.price.super.link.bidding.task.query")
       ) {
         try {
           // 提前过滤预检请求或非成功响应报文，避免读取空报文触发 JSON 解析报错
@@ -456,7 +457,21 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
           if (!text || text.trim().length < 5) return;
 
           console.log(`📦 [CSP-API] 截获竞价任务查询接口，响应大小: ${text.length} 字节`);
-          const json = JSON.parse(text);
+          const json = JSON.parse(text, (key, value, context) => {
+            // CSP 有时将长编号作为 JSON 数字发送，读取报文原文才能区分相邻 SKU。
+            if ((key === "superLinkId" || key === "skuId") && typeof value === "number") return context.source;
+            return value;
+          });
+          const taskInfo = json?.data?.data?.biddingTaskInfo;
+          if (taskInfo) {
+            const id = taskInfo.superLinkId;
+            mainImage = {
+              productId: typeof id === "string" || Number.isSafeInteger(id) ? String(id) : "",
+              url: typeof taskInfo.superLinkItemMainImg === "string" ? taskInfo.superLinkItemMainImg.trim() : "",
+            };
+            referenceSkus = { productId: mainImage.productId, rows: taskInfo.superLinkSkuList };
+          }
+          if (imageOnly || requiredSkusOnly) return;
 
           // 此接口的标准结构是 data.data.biddingTaskInfo；保留递归兜底，
           // 避免接口外层包装调整后丢失类目信息。
@@ -524,6 +539,15 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
     const pageTitle = await page.title();
     console.log(`📄 [CSP页面] 标题: "${pageTitle}" | URL: ${publicPageUrl(currentUrl)}`);
 
+    if (imageOnly || requiredSkusOnly) {
+      // 独立查询只等原商品的竞价报文。遇到登录或验证码，保留页面供用户处理。
+      await waitForVerifiedData(page, () => imageOnly ? mainImage : referenceSkus, {
+        timeoutMs: 25000,
+        resolve: async () => { throw new VerificationRequiredError(0, "manual"); },
+      });
+      return imageOnly ? { mainImage } : { referenceSkus };
+    }
+
     await waitForVerifiedData(page, async () => capturedKeyAttributes, {
       timeoutMs: 25000,
       verificationOptions: { onAttempt: (attempt) => console.log(`[验证] CSP 自动拖动滑块，第 ${attempt}/2 次`) },
@@ -557,6 +581,8 @@ export const scrapeCspProductAttrs = async (cspUrl, timeout = 60000) => {
 
     return {
       attrs: productAttrs,
+      mainImage,
+      referenceSkus,
       // 同时保留原始结构，供调用方按需使用
       raw: capturedKeyAttributes,
       // CSP 竞价类目是店小秘上架的优先分类依据；categoryId 为末级类目。

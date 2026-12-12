@@ -80,6 +80,42 @@ const mapCspFailureToHttpError = (productId, failReason) => {
 
 const normalizeCategoryId = (categoryId) => String(categoryId ?? "").trim();
 
+function readRequiredSkus(reference, productId) {
+  if (reference?.productId && reference.productId !== productId) {
+    throw new HttpError(422, "CSP_SKU_PRODUCT_MISMATCH", "竞价页参考 SKU 不属于原商品 " + productId);
+  }
+  if (reference?.productId !== productId || !Array.isArray(reference.rows) || !reference.rows.length) {
+    throw new HttpError(422, "CSP_REQUIRED_SKUS_MISSING", "竞价页未返回原商品 " + productId + " 的必报 SKU");
+  }
+  const seen = new Set();
+  const rows = reference.rows.map((sku, index) => {
+    const id = sku?.skuId;
+    const skuId = typeof id === "string" || Number.isSafeInteger(id) ? String(id).trim() : "";
+    if (!/^\d+$/.test(skuId) || seen.has(skuId)) {
+      throw new HttpError(422, "CSP_REQUIRED_SKU_INVALID", `CSP 第 ${index + 1} 条必报 SKU 编号无效或重复`);
+    }
+    seen.add(skuId);
+    const parts = typeof sku.skuTitle === "string" ? sku.skuTitle.split(/[;；]/u).map(part => part.trim()).filter(Boolean) : [];
+    const names = new Set();
+    const attributes = parts.map(part => {
+      const colon = part.search(/[:：]/u);
+      const name = colon > 0 ? part.slice(0, colon).trim() : "";
+      const value = colon > 0 ? part.slice(colon + 1).trim() : "";
+      if (!name || !value || names.has(name)) {
+        throw new HttpError(422, "CSP_REQUIRED_SKU_INVALID", `CSP 必报 SKU ${skuId} 的销售属性无法完整识别`);
+      }
+      names.add(name);
+      return { name, value };
+    });
+    if (!attributes.length) {
+      throw new HttpError(422, "CSP_REQUIRED_SKU_INVALID", `CSP 必报 SKU ${skuId} 缺少销售属性`);
+    }
+    const image = typeof sku.skuImg === "string" ? sku.skuImg.trim() : "";
+    return { skuId, attributes, ...(image && { image }) };
+  });
+  return { productId, rows };
+}
+
 /**
  * CSP 竞价页的末级类目对应当前活动实际要求的商品类目，应优先于商品页数据。
  * 商品页类目仍保留为回退值和排障依据。
@@ -101,6 +137,11 @@ export async function scrapeProduct(productId, options = {}) {
   }
 
   const includeCsp = options.includeCsp !== false;
+  const alternate = options.mainProductId ?? "";
+  if (typeof alternate !== "string" || (alternate.trim() && !/^\d{10,20}$/.test(alternate.trim()))) {
+    throw new HttpError(400, "INVALID_MAIN_PRODUCT_ID", "主站商品 ID 须为 10 到 20 位数字字符串");
+  }
+  const mainProductId = alternate.trim() || id;
 
   const pool = getTabPoolStatus();
   if (pool.activeTabs >= pool.maxConcurrentTabs) {
@@ -112,23 +153,36 @@ export async function scrapeProduct(productId, options = {}) {
   await acquireTabSlot(options.signal);
 
   try {
-    console.log(`[Scrape] Start product ${id} (includeCsp=${includeCsp})`);
+    console.log(`[Scrape] Start product ${id} (mainProductId=${mainProductId}, includeCsp=${includeCsp})`);
 
     let productData = null;
     let cspData = null;
 
     // One acquired slot owns at most one page, including when MAX_CONCURRENT_TABS=1.
-    productData = await scrapeWithTab(id, { reviewsCount: 10 });
-    if (includeCsp && productData?.title && String(productData.title).trim()) {
+    productData = await scrapeWithTab(mainProductId, { reviewsCount: 10 });
+    if (!String(productData?.title ?? "").trim()) {
+      throw new HttpError(422, "SCRAPE_TITLE_EMPTY", `主站商品 ${mainProductId} 未返回有效标题`);
+    }
+    if (mainProductId !== id) {
+      const returnedId = productData.productId;
+      if ((typeof returnedId !== "string" && !Number.isSafeInteger(returnedId)) || String(returnedId) !== mainProductId) {
+        throw new HttpError(422, "MAIN_PRODUCT_ID_MISMATCH", `主站返回的商品 ID 与填写的 ${mainProductId} 不符`);
+      }
+      productData.mainProductId = mainProductId;
+      productData.productId = id;
+    }
+    if (includeCsp) {
       try {
           const cspMeta = await fetchCspUrlByProductId(id);
-          const { attrs, raw, categoryIdList, categoryId, categoryChain } = await scrapeCspProductAttrs(cspMeta.cspUrl);
+          const { attrs, raw, categoryIdList, categoryId, categoryChain, mainImage, referenceSkus } = await scrapeCspProductAttrs(cspMeta.cspUrl);
           cspData = {
             success: true,
             cspUrl: cspMeta.cspUrl,
             periodName: cspMeta.periodName,
             activityId: cspMeta.activityId,
             taskId: cspMeta.taskId,
+            ...(mainImage?.productId === id && mainImage.url && { mainImage }),
+            ...(mainProductId !== id && { requiredSkus: readRequiredSkus(referenceSkus, id) }),
             productAttrs: attrs,
             attrsCount: Object.keys(attrs).length,
             rawKeyAttributes: raw,
@@ -137,16 +191,9 @@ export async function scrapeProduct(productId, options = {}) {
             categoryChain: categoryChain || "",
           };
       } catch (error) {
+        if (error instanceof HttpError) throw error;
         throw mapVerificationFailure(error, "csp") || mapCspFailureToHttpError(id, error?.message || "CSP 页面未能抓取属性");
       }
-    }
-
-    if (!productData || !productData.title || String(productData.title).trim() === "") {
-      throw new HttpError(
-        422,
-        "SCRAPE_TITLE_EMPTY",
-        `抓取验证失败：主站商品 ${id} 标题为空，可能已转跳登录或商品失效`
-      );
     }
 
     if (includeCsp && cspData) {
@@ -199,7 +246,13 @@ export async function scrapeProduct(productId, options = {}) {
   }
 }
 
-export async function scrapeCspAttrs({ productId, cspUrl }, signal) {
+export async function scrapeCspAttrs({ productId, cspUrl, imageOnly = false, requiredSkusOnly = false }, signal) {
+  if (typeof requiredSkusOnly !== "boolean" || (requiredSkusOnly && (imageOnly || typeof productId !== "string" || !/^\d{10,20}$/.test(productId)))) {
+    throw new HttpError(400, "CSP_SKU_REQUEST_INVALID", "查询必报 SKU 需单独提供原商品 ID（10 到 20 位数字）");
+  }
+  if (typeof imageOnly !== "boolean" || (imageOnly && (typeof productId !== "string" || !/^\d{10,20}$/.test(productId)))) {
+    throw new HttpError(400, "CSP_IMAGE_REQUEST_INVALID", "按主图搜同款需提供原商品 ID（10 到 20 位数字）");
+  }
   if (!productId && !cspUrl) {
     throw new HttpError(
       400,
@@ -231,7 +284,17 @@ export async function scrapeCspAttrs({ productId, cspUrl }, signal) {
 
   await acquireTabSlot(signal);
   try {
-    const { attrs, raw } = await scrapeCspProductAttrs(resolvedCspUrl);
+    const { attrs, raw, mainImage, referenceSkus } = await scrapeCspProductAttrs(resolvedCspUrl, undefined, { imageOnly, requiredSkusOnly });
+    if (requiredSkusOnly) return { productId, requiredSkus: readRequiredSkus(referenceSkus, productId) };
+    if (imageOnly) {
+      if (mainImage?.productId && mainImage.productId !== productId) {
+        throw new HttpError(422, "CSP_IMAGE_PRODUCT_MISMATCH", "竞价页面返回的主图不属于当前商品");
+      }
+      if (!mainImage?.url || mainImage.productId !== productId) {
+        throw new HttpError(422, "CSP_MAIN_IMAGE_MISSING", "该商品的 CSP 竞价页面未返回可核对的主图");
+      }
+      return { productId, mainImage };
+    }
     return {
       productId: productId || null,
       cspUrl: resolvedCspUrl,
@@ -241,6 +304,7 @@ export async function scrapeCspAttrs({ productId, cspUrl }, signal) {
       raw_key_attributes: raw,
     };
   } catch (error) {
+    if (error instanceof HttpError) throw error;
     const verificationError = mapVerificationFailure(error, "csp");
     if (verificationError) throw verificationError;
     throw new HttpError(500, "CSP_SCRAPE_FAILED", error.message, {

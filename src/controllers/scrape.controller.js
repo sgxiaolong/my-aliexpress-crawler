@@ -20,7 +20,8 @@ export const scrapeProductController = (req, res) =>
   sendScrapeResponse(res, async (signal) => {
     const id = req.query.id || req.body?.id || req.body?.productId;
     const includeCsp = req.query.includeCsp !== "false" && req.body?.includeCsp !== false;
-    const data = await scrapeProduct(id, { includeCsp, signal });
+    const mainProductId = req.query.mainProductId ?? req.body?.mainProductId;
+    const data = await scrapeProduct(id, { includeCsp, mainProductId, signal });
     return {
       success: true,
       mode: "Browser-Tab-Pool (Plan A)",
